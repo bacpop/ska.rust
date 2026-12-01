@@ -2,8 +2,8 @@
 
 use wasm_bindgen::prelude::*;
 
+use super::AlignData;
 use crate::cluster::{checked_distance_cutoff, cluster_distances_flat};
-use crate::AlignData;
 
 #[wasm_bindgen]
 /// Cluster samples by SNP distance threshold using a pre-computed `AlignData`.

@@ -39,6 +39,8 @@ pub mod nthash;
 #[cfg(target_family = "wasm")]
 use crate::wasm::fastx_wasm::{open_fasta, open_fastq, ReaderEnum};
 #[cfg(target_family = "wasm")]
+use crate::wasm::input_files::{split_fastx_name, FastxKind};
+#[cfg(target_family = "wasm")]
 use seq_io::fasta::Reader as FastaReader;
 #[cfg(target_family = "wasm")]
 use seq_io::fasta::Record as FastaRecord;
@@ -440,25 +442,11 @@ where
         }
 
         let file_name = input_files.0.name();
-        let mut file_type = file_name
-            .split('.')
-            .nth(file_name.split('.').count() - 1)
-            .unwrap();
-        if file_type == "gz" {
-            file_type = file_name
-                .split('.')
-                .nth(file_name.split('.').count() - 2)
-                .unwrap();
-        }
-
-        let is_reads: bool;
-        if ["fasta", "fa"].contains(&file_type) {
-            is_reads = false;
-        } else if ["fastq", "fq"].contains(&file_type) {
-            is_reads = true;
-        } else {
-            panic!("Unsupported file type.")
-        }
+        let is_reads = match split_fastx_name(&file_name) {
+            Some((_, FastxKind::Fastq)) => true,
+            Some((_, FastxKind::Fasta)) => false,
+            None => panic!("Unsupported file type: {file_name}"),
+        };
 
         let mut sk_dict = Self {
             k,
@@ -527,10 +515,8 @@ where
         &self.name
     }
 
-    /// Consume this dict and return the raw split-kmer map.
-    ///
-    /// Used by [`crate::wasm::ska_align::SkaAlign`] to retain only the HashMap
-    /// after incremental distance computation, freeing all other SkaDict overhead.
+    /// Consumes this dict and returns its split-k-mer map; `extract_alignment_sample` packs it
+    /// for transfer.
     #[cfg(target_family = "wasm")]
     pub fn into_kmers(self) -> HashMap<IntT, u8> {
         self.split_kmers

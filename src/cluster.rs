@@ -148,14 +148,16 @@ mod tests {
     #[test]
     fn strict_lower_triangle_clustering_uses_every_pair_in_order() {
         let names = ["a", "b", "c", "d"].map(str::to_owned);
-        // Pair values: a-b=1, a-c=2, b-c=3, a-d=4, b-d=5, c-d=6.
+        // Pair values: a-b=1, a-c=2, b-c=3, a-d=4, b-d=5, c-d=6. At threshold 3 a transposed
+        // (upper-triangle) index would join a-d instead of b-c, and so all four samples.
         let distances = [1, 2, 3, 4, 5, 6];
-        let (clusters, graph) = cluster_distances_flat(&names, &distances, 2).unwrap();
+        let (clusters, graph) = cluster_distances_flat(&names, &distances, 3).unwrap();
 
-        assert_eq!(graph.edge_count(), 2);
-        assert_eq!(clusters["a"], clusters["b"]);
-        assert_eq!(clusters["a"], clusters["c"]);
-        assert_ne!(clusters["a"], clusters["d"]);
+        assert_eq!(graph.edge_count(), 3);
+        assert_eq!(clusters["a"], 1);
+        assert_eq!(clusters["b"], 1);
+        assert_eq!(clusters["c"], 1);
+        assert_eq!(clusters["d"], 2);
     }
 
     #[test]

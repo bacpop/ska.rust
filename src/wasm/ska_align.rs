@@ -1,6 +1,5 @@
 //! Library that implements sequence alignment for a WebAssembly environment
 
-use crate::logw;
 use crate::ska_dict::bit_encoding::UInt;
 use crate::wasm::alignment_matrix::{
     strict_triangle_index, strict_triangle_len, AlignmentExportSession, AlignmentMatrix,
@@ -9,12 +8,11 @@ use crate::wasm::alignment_matrix::{
 use speedytree::DistanceMatrix;
 use speedytree::{Canonical, NeighborJoiningSolver};
 
-#[cfg(target_family = "wasm")]
-#[derive(Debug)]
 /// Main struct for alignment in a WebAssembly environment.
 ///
 /// Distances are held once in strict lower-triangle row order. An imported
 /// alignment has distances and names but no sparse split-kmer matrix.
+#[derive(Debug)]
 pub struct SkaAlign<IntT> {
     /// Sparse split-kmer postings, absent for an imported alignment.
     matrix: Option<AlignmentMatrix<IntT>>,
@@ -26,8 +24,11 @@ pub struct SkaAlign<IntT> {
     distances_capped: bool,
     /// Resumable split-kmer alignment exporter.
     export_session: Option<AlignmentExportSession>,
+    /// Samples written so far by the current or last export.
     export_samples_processed: usize,
+    /// Whether the last chunk ended an output part.
     export_part_complete: bool,
+    /// Whether the last chunk ended the export.
     export_complete: bool,
 }
 
@@ -36,7 +37,6 @@ where
     IntT: for<'a> UInt<'a> + 'static,
     u128: num_traits::AsPrimitive<IntT>,
 {
-    #[cfg(target_family = "wasm")]
     /// Constructor for an alignment built from split-kmer samples.
     pub fn new() -> Self {
         Self {
@@ -51,7 +51,6 @@ where
         }
     }
 
-    #[cfg(target_family = "wasm")]
     /// Constructor for an already aligned FASTA matrix. The distance vector is moved in.
     pub fn from_imported_distances(
         names: Vec<String>,
@@ -75,7 +74,31 @@ where
         })
     }
 
-    #[cfg(target_family = "wasm")]
+    /// Whether additions are closed or unavailable for an imported alignment.
+    pub fn is_sealed(&self) -> bool {
+        self.matrix.as_ref().is_none_or(AlignmentMatrix::is_sealed)
+    }
+
+    /// Reserve all distance entries through the planned total in one call.
+    pub fn set_expected_samples(&mut self, total: usize) -> Result<(), String> {
+        let matrix = self
+            .matrix
+            .as_mut()
+            .ok_or_else(|| "Imported alignments cannot accept new samples.".to_string())?;
+        let required = strict_triangle_len(total)
+            .ok_or_else(|| "Distance matrix size overflowed.".to_string())?;
+        if required < self.distances.len() {
+            return Err("Planned sample count is below the current alignment size.".into());
+        }
+        if self.distances.capacity() < required {
+            self.distances
+                .try_reserve_exact(required - self.distances.len())
+                .map_err(|error| format!("Could not reserve distance matrix: {error}"))?;
+        }
+        matrix.set_expected_samples(total)?;
+        Ok(())
+    }
+
     /// Stores packed split-kmer entries and updates this alignment's distance triangle in place.
     pub(crate) fn add_sample_words(
         &mut self,
@@ -103,18 +126,29 @@ where
             return Err(error);
         }
 
-        logw(
-            &format!(
-                "Computed distances for sample {} and stored it in the alignment",
-                name
-            ),
-            Some("info"),
+        log::info!(
+            "Computed distances for sample {} and stored it in the alignment",
+            name
         );
         self.names.push(name.to_string());
         Ok(())
     }
 
-    #[cfg(target_family = "wasm")]
+    /// Gets number of loaded samples.
+    pub fn get_size(&self) -> usize {
+        self.names.len()
+    }
+
+    /// Borrow the strict lower-triangle distance vector.
+    pub fn get_flat_distances(&self) -> &[u32] {
+        &self.distances
+    }
+
+    /// Whether any imported pairwise distance was capped.
+    pub fn distances_capped(&self) -> bool {
+        self.distances_capped
+    }
+
     /// Builds a tree using precomputed pairwise distances and explicit tip labels.
     pub fn build_tree(
         &self,
@@ -131,12 +165,9 @@ where
             return Err("Distance count does not match the sample count.".into());
         }
 
-        logw(
-            &format!("Initiating alignment in SkaAlign with {} input files.", n),
-            None,
-        );
+        log::info!("Initiating alignment in SkaAlign with {} input files.", n);
         on_stage("tree-distances");
-        logw("Building SpeedyTree distance matrix", None);
+        log::info!("Building SpeedyTree distance matrix");
 
         let mut names = Vec::new();
         names
@@ -176,58 +207,13 @@ where
         let distance_matrix = DistanceMatrix::build(matrix, names)
             .map_err(|error| format!("Could not build SpeedyTree distance matrix: {error}"))?;
         on_stage("tree");
-        logw("Calculating tree", None);
+        log::info!("Calculating tree");
         let tree = NeighborJoiningSolver::<Canonical>::default(distance_matrix)
             .solve()
             .map_err(|error| format!("Could not build neighbour-joining tree: {error}"))?;
 
-        logw("Obtaining tree", None);
+        log::info!("Obtaining tree");
         Ok(speedytree::to_newick(&tree))
-    }
-
-    #[cfg(target_family = "wasm")]
-    /// Borrow the strict lower-triangle distance vector.
-    pub fn get_flat_distances(&self) -> &[u32] {
-        &self.distances
-    }
-
-    #[cfg(target_family = "wasm")]
-    /// Whether any imported pairwise distance was capped.
-    pub fn distances_capped(&self) -> bool {
-        self.distances_capped
-    }
-
-    #[cfg(target_family = "wasm")]
-    /// Gets number of loaded samples.
-    pub fn get_size(&self) -> usize {
-        self.names.len()
-    }
-
-    /// Whether additions are closed or unavailable for an imported alignment.
-    pub fn is_sealed(&self) -> bool {
-        self.matrix
-            .as_ref()
-            .map_or(true, AlignmentMatrix::is_sealed)
-    }
-
-    /// Reserve all distance entries through the planned total in one call.
-    pub fn set_expected_samples(&mut self, total: usize) -> Result<(), String> {
-        let matrix = self
-            .matrix
-            .as_mut()
-            .ok_or_else(|| "Imported alignments cannot accept new samples.".to_string())?;
-        let required = strict_triangle_len(total)
-            .ok_or_else(|| "Distance matrix size overflowed.".to_string())?;
-        if required < self.distances.len() {
-            return Err("Planned sample count is below the current alignment size.".into());
-        }
-        if self.distances.capacity() < required {
-            self.distances
-                .try_reserve_exact(required - self.distances.len())
-                .map_err(|error| format!("Could not reserve distance matrix: {error}"))?;
-        }
-        matrix.set_expected_samples(total)?;
-        Ok(())
     }
 
     /// Whether this handle has split-kmer sites that can be exported as FASTA.
@@ -273,14 +259,17 @@ where
         Ok(chunk.bytes)
     }
 
+    /// Samples written so far by the current or last export.
     pub fn alignment_export_samples_processed(&self) -> usize {
         self.export_samples_processed
     }
 
+    /// Whether the last chunk ended an output part.
     pub fn alignment_export_part_complete(&self) -> bool {
         self.export_part_complete
     }
 
+    /// Whether the last chunk ended the export.
     pub fn alignment_export_complete(&self) -> bool {
         self.export_complete
     }
@@ -296,11 +285,8 @@ where
             .release_export()
     }
 
-    /// Discard exporter state and reset cursors for a retry from sample zero.
+    /// Discard exporter state; the next `begin_alignment_export` restarts from sample zero.
     pub fn cancel_alignment_export(&mut self) {
-        if let Some(matrix) = self.matrix.as_mut() {
-            matrix.reset_export_cursors();
-        }
         self.export_session = None;
         self.export_samples_processed = 0;
         self.export_part_complete = false;
@@ -308,62 +294,12 @@ where
     }
 }
 
-/// Produce Newick-safe, unique labels while preserving the original sample order.
-#[cfg(target_family = "wasm")]
-pub(crate) fn make_tree_tip_names(names: &[String]) -> Vec<String> {
-    use std::collections::{HashMap, HashSet};
-
-    let stems: Vec<String> = names
-        .iter()
-        .map(|name| {
-            let lower = name.to_ascii_lowercase();
-            let end = if lower.ends_with(".gz") {
-                name.len() - 3
-            } else {
-                name.len()
-            };
-            let suffixes = [
-                ".fa", ".fna", ".fasta", ".fas", ".fq", ".fnq", ".fastq", ".aln",
-            ];
-            let stem_end = suffixes
-                .iter()
-                .find(|suffix| lower[..end].ends_with(**suffix))
-                .map_or(name.len(), |suffix| end - suffix.len());
-            let stem: String = name[..stem_end]
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
-            if stem.is_empty() {
-                "sample".to_string()
-            } else {
-                stem
-            }
-        })
-        .collect();
-    // Reserve natural stems so a duplicate "a" cannot take another sample's "a__2".
-    let mut reserved: HashSet<String> = stems.iter().cloned().collect();
-    let mut used = HashSet::new();
-    let mut next_suffix: HashMap<String, usize> = HashMap::new();
-    stems
-        .into_iter()
-        .map(|stem| {
-            if used.insert(stem.clone()) {
-                return stem;
-            }
-            let next = next_suffix.entry(stem.clone()).or_insert(2);
-            loop {
-                let candidate = format!("{stem}__{next}");
-                *next += 1;
-                if reserved.insert(candidate.clone()) {
-                    return candidate;
-                }
-            }
-        })
-        .collect()
+impl<IntT> Default for SkaAlign<IntT>
+where
+    IntT: for<'a> UInt<'a> + 'static,
+    u128: num_traits::AsPrimitive<IntT>,
+{
+    fn default() -> Self {
+        Self::new()
+    }
 }

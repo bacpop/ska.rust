@@ -36,8 +36,6 @@ use std::io::Write;
 use std::str;
 
 use hashbrown::hash_set::Entry::*;
-#[cfg(target_family = "wasm")]
-use hashbrown::HashMap;
 use hashbrown::HashSet;
 use rayon::prelude::*;
 
@@ -69,6 +67,9 @@ use crate::ska_ref::aln_writer::AlnWriter;
 pub mod idx_check;
 #[cfg(not(target_family = "wasm"))]
 use crate::ska_ref::idx_check::IdxCheck;
+pub(crate) mod vcf_site;
+#[cfg(not(target_family = "wasm"))]
+use crate::ska_ref::vcf_site::VcfSite;
 
 #[cfg(not(target_family = "wasm"))]
 use crate::merge_ska_dict::MergeSkaDict;
@@ -78,8 +79,6 @@ use crate::ska_dict::bit_encoding::UInt;
 use crate::ska_dict::bit_encoding::{UInt, RC_IUPAC};
 use crate::ska_dict::split_kmer::SplitKmer;
 
-#[cfg(target_family = "wasm")]
-use crate::logw;
 #[cfg(target_family = "wasm")]
 use crate::wasm::{fastx_wasm::open_fasta, ska_map::Variant};
 #[cfg(target_family = "wasm")]
@@ -460,13 +459,10 @@ where
                 }
             }
             if cfg!(debug_assertions) {
-                logw(
-                    &format!(
-                        "Masking {} unique split k-mer repeats spanning {} bases",
-                        repeats.len(),
-                        repeat_coors.len()
-                    ),
-                    None,
+                log::info!(
+                    "Masking {} unique split k-mer repeats spanning {} bases",
+                    repeats.len(),
+                    repeat_coors.len()
                 );
             }
         }
@@ -710,168 +706,50 @@ where
         for (sample_variants, (map_chrom, map_pos)) in var_t_owned.outer_iter().zip(idx_map.iter())
         {
             let ref_base = self.seq[map_chrom][map_pos];
-            let ref_allele = u8_to_base(ref_base);
-
-            let mut genotype_vec = Vec::with_capacity(var_t_owned.ncols());
-            let mut alt_bases: Vec<Base> = Vec::new();
-            let mut variant = false;
-            for mapped_base in sample_variants {
-                let gt = if *mapped_base == ref_base {
-                    String::from("0")
-                } else if *mapped_base == b'-' {
-                    variant = true;
-                    String::from(".")
-                } else {
-                    variant = true;
-                    let alt_base = u8_to_base(*mapped_base);
-                    if !alt_bases.contains(&alt_base) {
-                        alt_bases.push(alt_base);
-                    }
-                    (alt_bases.iter().position(|&r| r == alt_base).unwrap() + 1).to_string()
-                };
-                genotype_vec.push(vec![Some(Value::String(gt))]);
-            }
-            if variant {
-                let genotypes = Genotypes::new(keys.clone(), genotype_vec);
-                let alt_alleles: Vec<Allele> =
-                    alt_bases.iter().map(|a| Allele::Bases(vec![*a])).collect();
-                let record = vcf::Record::builder()
-                    .set_chromosome(
-                        self.chrom_names[map_chrom]
-                            .parse()
-                            .expect("Invalid chromosome name"),
-                    )
-                    .set_position(Position::from(map_pos + 1))
-                    .add_reference_base(ref_allele)
-                    .set_alternate_bases(AlternateBases::from(alt_alleles))
-                    .set_genotypes(genotypes)
-                    .build()
-                    .expect("Could not construct record");
-                writer.write_record(&header, &record)?;
-            }
+            let Some(site) = VcfSite::new(ref_base, sample_variants.iter().copied()) else {
+                continue;
+            };
+            let genotype_vec: Vec<Vec<Option<Value>>> = site
+                .genotypes
+                .iter()
+                .map(|genotype| {
+                    let gt = genotype.map_or_else(|| String::from("."), |index| index.to_string());
+                    vec![Some(Value::String(gt))]
+                })
+                .collect();
+            let genotypes = Genotypes::new(keys.clone(), genotype_vec);
+            let alt_alleles: Vec<Allele> = site
+                .alt_bases
+                .iter()
+                .map(|&alt| Allele::Bases(vec![u8_to_base(alt)]))
+                .collect();
+            let record = vcf::Record::builder()
+                .set_chromosome(
+                    self.chrom_names[map_chrom]
+                        .parse()
+                        .expect("Invalid chromosome name"),
+                )
+                .set_position(Position::from(map_pos + 1))
+                .add_reference_base(u8_to_base(ref_base))
+                .set_alternate_bases(AlternateBases::from(alt_alleles))
+                .set_genotypes(genotypes)
+                .build()
+                .expect("Could not construct record");
+            writer.write_record(&header, &record)?;
         }
         Ok(())
-    }
-
-    #[cfg(target_family = "wasm")]
-    fn sanitise_vcf_sample_name(name: &str) -> String {
-        name.chars()
-            .map(|c| match c {
-                '\t' | '\r' | '\n' => '_',
-                _ => c,
-            })
-            .collect()
-    }
-
-    #[cfg(target_family = "wasm")]
-    fn normalise_vcf_base(base: u8) -> u8 {
-        match base.to_ascii_uppercase() {
-            b'A' | b'C' | b'G' | b'T' => base.to_ascii_uppercase(),
-            _ => b'N',
-        }
-    }
-
-    #[cfg(target_family = "wasm")]
-    fn format_wasm_gt(base: u8, ref_base: u8, alt_bases: &mut Vec<u8>) -> String {
-        if base == b'-' {
-            return String::from(".");
-        }
-
-        let normalised_base = Self::normalise_vcf_base(base);
-        if normalised_base == ref_base {
-            return String::from("0");
-        }
-
-        if let Some(idx) = alt_bases.iter().position(|alt| *alt == normalised_base) {
-            (idx + 1).to_string()
-        } else {
-            alt_bases.push(normalised_base);
-            alt_bases.len().to_string()
-        }
-    }
-
-    #[cfg(target_family = "wasm")]
-    /// Writes mapped variants for browser use as combined VCF text.
-    pub fn write_vcf_text_from_sparse_maps(
-        &self,
-        sample_names: &[String],
-        sample_maps: &[Vec<Variant>],
-    ) -> String {
-        let mut mapped_by_sample: Vec<HashMap<(usize, usize), u8>> =
-            Vec::with_capacity(sample_maps.len());
-        for sample_map in sample_maps {
-            let mut mapped = HashMap::with_capacity(sample_map.len());
-            for variant in sample_map {
-                mapped.insert((variant.chrom, variant.pos), variant.base);
-            }
-            mapped_by_sample.push(mapped);
-        }
-
-        let mut vcf = String::new();
-        vcf.push_str("##fileformat=VCFv4.3\n");
-        vcf.push_str("##source=ska.rust\n");
-        for chrom_name in &self.chrom_names {
-            vcf.push_str("##contig=<ID=");
-            vcf.push_str(chrom_name);
-            vcf.push_str(">\n");
-        }
-        vcf.push_str("##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n");
-        vcf.push_str("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT");
-        for sample_name in sample_names {
-            vcf.push('\t');
-            vcf.push_str(&Self::sanitise_vcf_sample_name(sample_name));
-        }
-        vcf.push('\n');
-
-        for ref_kmer in self.kmers() {
-            let ref_base = Self::normalise_vcf_base(self.seq[ref_kmer.chrom][ref_kmer.pos]);
-            let mut alt_bases: Vec<u8> = Vec::new();
-            let mut genotypes: Vec<String> = Vec::with_capacity(mapped_by_sample.len());
-
-            for mapped in &mapped_by_sample {
-                let base = mapped
-                    .get(&(ref_kmer.chrom, ref_kmer.pos))
-                    .copied()
-                    .unwrap_or(b'-');
-                genotypes.push(Self::format_wasm_gt(base, ref_base, &mut alt_bases));
-            }
-
-            if alt_bases.is_empty() {
-                continue;
-            }
-
-            let chrom_name = self
-                .chrom_names
-                .get(ref_kmer.chrom)
-                .map(String::as_str)
-                .unwrap_or("contig");
-            vcf.push_str(chrom_name);
-            vcf.push('\t');
-            vcf.push_str(&(ref_kmer.pos + 1).to_string());
-            vcf.push_str("\t.\t");
-            vcf.push(ref_base as char);
-            vcf.push('\t');
-            for (idx, alt_base) in alt_bases.iter().enumerate() {
-                if idx > 0 {
-                    vcf.push(',');
-                }
-                vcf.push(*alt_base as char);
-            }
-            vcf.push_str("\t.\t.\t.\tGT");
-            for genotype in genotypes {
-                vcf.push('\t');
-                vcf.push_str(&genotype);
-            }
-            vcf.push('\n');
-        }
-
-        vcf
     }
 
     /// Returns the k value associated with this SkaRef struct
     #[cfg(target_family = "wasm")]
     pub fn get_k(&self) -> usize {
         self.k
+    }
+
+    /// Chromosome names, in reference order.
+    #[cfg(target_family = "wasm")]
+    pub fn get_chrom_names(&self) -> &[String] {
+        &self.chrom_names
     }
 
     /// Returns a reference to the sequence
