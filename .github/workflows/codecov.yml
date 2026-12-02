@@ -36,11 +36,11 @@ jobs:
       # You may pin to the exact commit or the version.
       # uses: codecov/codecov-action@81cd2dc8148241f03f5839d295e000b8f761e378
       # uses: codecov/codecov-action@v3.1.0
-      uses: codecov/codecov-action@v5.1.2
+      uses: codecov/codecov-action@v7.1.1
       with:
         # Repository upload token - get it from codecov.io. Required only for private repositories
         token: ${{ secrets.CODECOV_TOKEN }}
-        file: ./lcov.info
+        files: ./lcov.info
         # Specify whether the Codecov output should be verbose
         verbose: true
         fail_ci_if_error: true
