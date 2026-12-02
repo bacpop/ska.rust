@@ -1,127 +1,305 @@
 //! Library that implements sequence alignment for a WebAssembly environment
 
-use crate::logw;
 use crate::ska_dict::bit_encoding::UInt;
-use crate::ska_dict::SkaDict;
-use crate::QualFilter;
-use crate::QualOpts;
+use crate::wasm::alignment_matrix::{
+    strict_triangle_index, strict_triangle_len, AlignmentExportSession, AlignmentMatrix,
+};
 
 use speedytree::DistanceMatrix;
 use speedytree::{Canonical, NeighborJoiningSolver};
 
-#[cfg(target_arch = "wasm32")]
-#[derive(Debug, Clone, Default)]
-/// Main struct for alignment in a WebAssembly environment
+/// Main struct for alignment in a WebAssembly environment.
+///
+/// Distances are held once in strict lower-triangle row order. An imported
+/// alignment has distances and names but no sparse split-kmer matrix.
+#[derive(Debug)]
 pub struct SkaAlign<IntT> {
-    /// Vector of SkaDicts
-    queries_ska: Vec<SkaDict<IntT>>,
-    /// k-value being used
-    k: usize,
+    /// Sparse split-kmer postings, absent for an imported alignment.
+    matrix: Option<AlignmentMatrix<IntT>>,
+    /// Pair order is (1,0), (2,0), (2,1), …; no diagonal entries are stored.
+    distances: Vec<u32>,
+    /// Sample names in insertion order.
+    names: Vec<String>,
+    /// True if at least one imported pairwise distance was capped at u32::MAX.
+    distances_capped: bool,
+    /// Resumable split-kmer alignment exporter.
+    export_session: Option<AlignmentExportSession>,
+    /// Samples written so far by the current or last export.
+    export_samples_processed: usize,
+    /// Whether the last chunk ended an output part.
+    export_part_complete: bool,
+    /// Whether the last chunk ended the export.
+    export_complete: bool,
 }
 
 impl<IntT> SkaAlign<IntT>
 where
-    IntT: for<'a> UInt<'a>,
+    IntT: for<'a> UInt<'a> + 'static,
+    u128: num_traits::AsPrimitive<IntT>,
 {
-    #[cfg(target_arch = "wasm32")]
-    /// Constructor of a SkaAlign struct
-    pub fn new(k: usize) -> Self {
+    /// Constructor for an alignment built from split-kmer samples.
+    pub fn new() -> Self {
         Self {
-            queries_ska: Vec::new(),
-            k,
+            matrix: Some(AlignmentMatrix::default()),
+            distances: Vec::new(),
+            names: Vec::new(),
+            distances_capped: false,
+            export_session: None,
+            export_samples_processed: 0,
+            export_part_complete: false,
+            export_complete: false,
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
-    /// Adds a file through a SkaDict.
-    pub fn add_file(
+    /// Constructor for an already aligned FASTA matrix. The distance vector is moved in.
+    pub fn from_imported_distances(
+        names: Vec<String>,
+        distances: Vec<u32>,
+        distances_capped: bool,
+    ) -> Result<Self, String> {
+        let expected = strict_triangle_len(names.len())
+            .ok_or_else(|| "Imported alignment has too many samples.".to_string())?;
+        if distances.len() != expected {
+            return Err("Imported distance count does not match the sample count.".into());
+        }
+        Ok(Self {
+            matrix: None,
+            distances,
+            names,
+            distances_capped,
+            export_session: None,
+            export_samples_processed: 0,
+            export_part_complete: false,
+            export_complete: false,
+        })
+    }
+
+    /// Whether additions are closed or unavailable for an imported alignment.
+    pub fn is_sealed(&self) -> bool {
+        self.matrix.as_ref().is_none_or(AlignmentMatrix::is_sealed)
+    }
+
+    /// Reserve all distance entries through the planned total in one call.
+    pub fn set_expected_samples(&mut self, total: usize) -> Result<(), String> {
+        let matrix = self
+            .matrix
+            .as_mut()
+            .ok_or_else(|| "Imported alignments cannot accept new samples.".to_string())?;
+        let required = strict_triangle_len(total)
+            .ok_or_else(|| "Distance matrix size overflowed.".to_string())?;
+        if required < self.distances.len() {
+            return Err("Planned sample count is below the current alignment size.".into());
+        }
+        if self.distances.capacity() < required {
+            self.distances
+                .try_reserve_exact(required - self.distances.len())
+                .map_err(|error| format!("Could not reserve distance matrix: {error}"))?;
+        }
+        matrix.set_expected_samples(total)?;
+        Ok(())
+    }
+
+    /// Stores packed split-kmer entries and updates this alignment's distance triangle in place.
+    pub(crate) fn add_sample_words(
         &mut self,
-        file1: &web_sys::File,
-        file2: Option<&web_sys::File>,
-        proportions_reads: Option<f64>,
         name: &str,
-        idx: usize,
-    ) {
-        self.queries_ska.push(SkaDict::new(
-            self.k,
-            idx,
-            (file1, file2),
-            name,
-            // if file2.is_some() {true} else {false},
-            true, // TEMP TODO: made true by default, change when web can be edited again and add a box that asks what files will be submitted
-            &QualOpts {
-                min_count: 1,
-                min_qual: 0,
-                qual_filter: QualFilter::NoFilter,
-            },
-            proportions_reads,
-        ));
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    /// Performs the alignment
-    pub fn align(&mut self, file_names: &[String]) -> String {
-        logw(
-            &format!(
-                "Initiating alignment in SkaAlign with {} input files.",
-                file_names.len(),
-            ),
-            None,
-        );
-
-        logw("Creating pairwise distances matrix as text.", None);
-        let mut pairwise_distances = vec![vec![0; self.queries_ska.len()]; self.queries_ska.len()];
-
-        let mut phylip_format = "".to_string();
-        phylip_format += format!("{}\n", self.queries_ska.len()).as_str();
-
-        for i in 0..self.queries_ska.len() {
-            phylip_format += file_names[i]
-                .to_string()
-                .replace(" ", "_")
-                .replace(".fasta", "")
-                .replace(".fa", "")
-                .replace(".fastq", "")
-                .replace(".fq", "")
-                .as_str();
-            for j in 0..self.queries_ska.len() {
-                // Do it on only half of the matrix
-                for ref_kmer in self.queries_ska[i].kmers().iter() {
-                    if let Some(kmer_match) = self.queries_ska[j].kmers().get(ref_kmer.0) {
-                        if *kmer_match != *ref_kmer.1 {
-                            pairwise_distances[i][j] += 1;
-                        }
-                    }
-                }
-                phylip_format += format!("\t{}", pairwise_distances[i][j]).as_str();
-            }
-            phylip_format += "\n";
+        words: Vec<u32>,
+        on_stage: &dyn Fn(&str),
+    ) -> Result<(), String> {
+        on_stage("distances");
+        let row_start = self.distances.len();
+        let row_end = row_start
+            .checked_add(self.names.len())
+            .ok_or_else(|| "Distance matrix size overflowed.".to_string())?;
+        if row_end > self.distances.capacity() {
+            return Err("Distance capacity was not reserved for the planned batch.".into());
         }
 
-        logw(&format!("{:?}", phylip_format), None);
-        logw("Converting matrix to DistanceMatrix struct.", None);
+        let matrix = self
+            .matrix
+            .as_mut()
+            .ok_or_else(|| "Imported alignments cannot accept split-kmer samples.".to_string())?;
+        self.distances.resize(row_end, 0);
+        if let Err(error) = matrix.add_sample_words(words, &mut self.distances[row_start..row_end])
+        {
+            self.distances.truncate(row_start);
+            return Err(error);
+        }
 
-        let d = DistanceMatrix::read_from_phylip(phylip_format.as_bytes()).unwrap();
-
-        logw("Calculating tree", None);
-        let tree = NeighborJoiningSolver::<Canonical>::default(d.clone())
-            .solve()
-            .unwrap();
-
-        logw("Obtaining tree", None);
-
-        speedytree::to_newick(&tree)
+        log::info!(
+            "Computed distances for sample {} and stored it in the alignment",
+            name
+        );
+        self.names.push(name.to_string());
+        Ok(())
     }
 
-    #[cfg(target_arch = "wasm32")]
-    /// Gets number of queries
+    /// Gets number of loaded samples.
     pub fn get_size(&self) -> usize {
-        self.queries_ska.len()
+        self.names.len()
     }
 
-    #[cfg(target_arch = "wasm32")]
-    /// Gets number of queries
-    pub fn get_queries(&self) -> &Vec<SkaDict<IntT>> {
-        &self.queries_ska
+    /// Borrow the strict lower-triangle distance vector.
+    pub fn get_flat_distances(&self) -> &[u32] {
+        &self.distances
+    }
+
+    /// Whether any imported pairwise distance was capped.
+    pub fn distances_capped(&self) -> bool {
+        self.distances_capped
+    }
+
+    /// Builds a tree using precomputed pairwise distances and explicit tip labels.
+    pub fn build_tree(
+        &self,
+        tree_tip_names: &[String],
+        on_stage: &dyn Fn(&str),
+    ) -> Result<String, String> {
+        let n = self.names.len();
+        if n < 3 || tree_tip_names.len() != n {
+            return Err("Tree construction requires at least three matching sample names.".into());
+        }
+        let expected =
+            strict_triangle_len(n).ok_or_else(|| "Distance matrix size overflowed.".to_string())?;
+        if self.distances.len() != expected {
+            return Err("Distance count does not match the sample count.".into());
+        }
+
+        log::info!("Initiating alignment in SkaAlign with {} input files.", n);
+        on_stage("tree-distances");
+        log::info!("Building SpeedyTree distance matrix");
+
+        let mut names = Vec::new();
+        names
+            .try_reserve_exact(n)
+            .map_err(|error| format!("Could not allocate tree sample names: {error}"))?;
+        for name in tree_tip_names {
+            names.push(name.clone());
+        }
+
+        let mut matrix = Vec::new();
+        matrix
+            .try_reserve_exact(n)
+            .map_err(|error| format!("Could not allocate tree matrix rows: {error}"))?;
+        for row in 0..n {
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(n)
+                .map_err(|error| format!("Could not allocate tree matrix row: {error}"))?;
+            for column in 0..n {
+                let distance = if row == column {
+                    0
+                } else {
+                    let (lower_row, lower_column) = if row > column {
+                        (row, column)
+                    } else {
+                        (column, row)
+                    };
+                    let index = strict_triangle_index(lower_row, lower_column)
+                        .ok_or_else(|| "Invalid distance matrix index.".to_string())?;
+                    self.distances[index]
+                };
+                values.push(f64::from(distance));
+            }
+            matrix.push(values);
+        }
+
+        let distance_matrix = DistanceMatrix::build(matrix, names)
+            .map_err(|error| format!("Could not build SpeedyTree distance matrix: {error}"))?;
+        on_stage("tree");
+        log::info!("Calculating tree");
+        let tree = NeighborJoiningSolver::<Canonical>::default(distance_matrix)
+            .solve()
+            .map_err(|error| format!("Could not build neighbour-joining tree: {error}"))?;
+
+        log::info!("Obtaining tree");
+        Ok(speedytree::to_newick(&tree))
+    }
+
+    /// Whether this handle has split-kmer sites that can be exported as FASTA.
+    pub fn can_export_alignment(&self) -> bool {
+        self.matrix.is_some()
+    }
+
+    /// Start a resumable export. Each returned chunk is one gzip member.
+    pub fn begin_alignment_export(&mut self, samples_per_part: usize) -> Result<(), String> {
+        if self.export_session.is_some() {
+            return Err("An alignment export is already in progress.".into());
+        }
+        let matrix = self.matrix.as_mut().ok_or_else(|| {
+            "Imported alignments cannot be exported as split-kmer FASTA.".to_string()
+        })?;
+        self.export_session = Some(matrix.begin_export(&self.names, samples_per_part)?);
+        self.export_samples_processed = 0;
+        self.export_part_complete = false;
+        self.export_complete = false;
+        Ok(())
+    }
+
+    /// Compress and return the next batch, retaining only the reusable packed workspace.
+    pub fn next_alignment_export_chunk(
+        &mut self,
+        on_sample: &dyn Fn(usize),
+    ) -> Result<Vec<u8>, String> {
+        let session = self
+            .export_session
+            .as_mut()
+            .ok_or_else(|| "No alignment export is in progress.".to_string())?;
+        let matrix = self
+            .matrix
+            .as_mut()
+            .ok_or_else(|| "No extracted alignment is available.".to_string())?;
+        let chunk = matrix.next_export_chunk(&self.names, session, on_sample)?;
+        self.export_samples_processed = chunk.samples_processed;
+        self.export_part_complete = chunk.part_complete;
+        self.export_complete = chunk.complete;
+        if chunk.complete {
+            self.export_session = None;
+        }
+        Ok(chunk.bytes)
+    }
+
+    /// Samples written so far by the current or last export.
+    pub fn alignment_export_samples_processed(&self) -> usize {
+        self.export_samples_processed
+    }
+
+    /// Whether the last chunk ended an output part.
+    pub fn alignment_export_part_complete(&self) -> bool {
+        self.export_part_complete
+    }
+
+    /// Whether the last chunk ended the export.
+    pub fn alignment_export_complete(&self) -> bool {
+        self.export_complete
+    }
+
+    /// Release the frozen sparse sites after the caller has accepted the final output.
+    pub fn finish_alignment_export(&mut self) -> Result<(), String> {
+        if !self.export_complete {
+            return Err("The alignment export is not complete yet.".into());
+        }
+        self.matrix
+            .as_mut()
+            .ok_or_else(|| "No extracted alignment is available.".to_string())?
+            .release_export()
+    }
+
+    /// Discard exporter state; the next `begin_alignment_export` restarts from sample zero.
+    pub fn cancel_alignment_export(&mut self) {
+        self.export_session = None;
+        self.export_samples_processed = 0;
+        self.export_part_complete = false;
+        self.export_complete = false;
+    }
+}
+
+impl<IntT> Default for SkaAlign<IntT>
+where
+    IntT: for<'a> UInt<'a> + 'static,
+    u128: num_traits::AsPrimitive<IntT>,
+{
+    fn default() -> Self {
+        Self::new()
     }
 }

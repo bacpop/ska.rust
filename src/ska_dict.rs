@@ -19,9 +19,9 @@
 use std::cmp::Ordering;
 
 use hashbrown::HashMap;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 extern crate needletail;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use needletail::{parse_fastx_file, parser::Format};
 
 pub mod split_kmer;
@@ -36,19 +36,21 @@ use crate::ska_dict::bloom_filter::KmerFilter;
 
 pub mod nthash;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 use crate::wasm::fastx_wasm::{open_fasta, open_fastq, ReaderEnum};
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
+use crate::wasm::input_files::{split_fastx_name, FastxKind};
+#[cfg(target_family = "wasm")]
 use seq_io::fasta::Reader as FastaReader;
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 use seq_io::fasta::Record as FastaRecord;
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 use seq_io::fastq::Reader as FastqReader;
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 use seq_io::fastq::Record as FastqRecord;
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 use std::io::Read;
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 use wasm_bindgen_file_reader::WebSysFile;
 
 /// Holds the split-kmer dictionary, and basic information such as k-mer size.
@@ -114,7 +116,7 @@ where
 
     /// Iterates through all the k-mers from an input fastx file and adds them
     /// to the dictionary
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     fn add_file_kmers(
         &mut self,
         filename: &str,
@@ -181,7 +183,7 @@ where
 
     /// Iterates through all the k-mers from an input fastx file and adds them
     /// to the dictionary
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     pub fn add_file_kmers<F: Read>(
         &mut self,
         file: &mut F,
@@ -205,20 +207,19 @@ where
         let step = 1_f64 / proportion_reads.unwrap();
 
         let mut iter_reads = 0;
-        while let Some((seq, seq_len)) = match reader {
+        while let Some((seq, seq_len, quality)) = match reader {
             ReaderType::Fasta(ref mut r) => {
                 if let Some(record) = r.next() {
                     let seqrec = record.expect("Invalid FASTA record");
-                    // There can be \n in the sequence, its ascii code is 10
+                    // Remove line endings from wrapped sequence records.
                     let seq: Vec<u8> = seqrec
                         .seq()
-                        .to_vec()
                         .iter()
-                        .filter(|&x| *x != 10)
-                        .cloned()
+                        .filter(|&&x| x != b'\n' && x != b'\r')
+                        .copied()
                         .collect();
                     let seq_len = seq.len();
-                    Some((seq, seq_len))
+                    Some((seq, seq_len, None))
                 } else {
                     None
                 }
@@ -226,16 +227,21 @@ where
             ReaderType::Fastq(ref mut r) => {
                 if let Some(record) = r.next() {
                     let seqrec = record.expect("Invalid FASTQ record");
-                    // There can be \n in the sequence, its ascii code is 10
+                    // Remove line endings from wrapped sequence records.
                     let seq: Vec<u8> = seqrec
                         .seq()
-                        .to_vec()
                         .iter()
-                        .filter(|&x| *x != 10)
-                        .cloned()
+                        .filter(|&&x| x != b'\n' && x != b'\r')
+                        .copied()
                         .collect();
                     let seq_len = seq.len();
-                    Some((seq, seq_len))
+                    let quality = seqrec
+                        .qual()
+                        .iter()
+                        .filter(|&&x| x != b'\n' && x != b'\r')
+                        .copied()
+                        .collect::<Vec<_>>();
+                    Some((seq, seq_len, Some(quality)))
                 } else {
                     None
                 }
@@ -251,7 +257,7 @@ where
             let kmer_opt = SplitKmer::new(
                 seq.into(),
                 seq_len,
-                None,
+                quality.as_deref(),
                 self.k,
                 self.rc,
                 qual.min_qual,
@@ -328,7 +334,7 @@ where
     /// - Input file cannot be read
     /// - Input file contains invalid fastx record
     /// - Input file contains no valid sequence to find at least on split k-mer
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         k: usize,
@@ -361,7 +367,9 @@ where
             .expect("Invalid FASTA/Q record");
         let mut is_reads = false;
         if seq_peek.format() == Format::Fastq {
-            sk_dict.kmer_filter.init();
+            if qual.min_count > 1 {
+                sk_dict.kmer_filter.init();
+            }
             is_reads = true;
         }
 
@@ -374,6 +382,7 @@ where
         if sk_dict.ksize() == 0 {
             panic!("{} has no valid sequence", files.0);
         }
+        sk_dict.kmer_filter.free_buffer();
         sk_dict
     }
 
@@ -417,7 +426,7 @@ where
     /// - Input file cannot be read
     /// - Input file contains invalid fastx record
     /// - Input file contains no valid sequence to find at least on split k-mer
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         k: usize,
@@ -433,25 +442,11 @@ where
         }
 
         let file_name = input_files.0.name();
-        let mut file_type = file_name
-            .split('.')
-            .nth(file_name.split('.').count() - 1)
-            .unwrap();
-        if file_type == "gz" {
-            file_type = file_name
-                .split('.')
-                .nth(file_name.split('.').count() - 2)
-                .unwrap();
-        }
-
-        let is_reads: bool;
-        if ["fasta", "fa"].contains(&file_type) {
-            is_reads = false;
-        } else if ["fastq", "fq"].contains(&file_type) {
-            is_reads = true;
-        } else {
-            panic!("Unsupported file type.")
-        }
+        let is_reads = match split_fastx_name(&file_name) {
+            Some((_, FastxKind::Fastq)) => true,
+            Some((_, FastxKind::Fasta)) => false,
+            None => panic!("Unsupported file type: {file_name}"),
+        };
 
         let mut sk_dict = Self {
             k,
@@ -461,6 +456,10 @@ where
             split_kmers: HashMap::default(),
             kmer_filter: KmerFilter::new(qual.min_count),
         };
+
+        if is_reads && qual.min_count > 1 {
+            sk_dict.kmer_filter.init();
+        }
 
         // Build the dict
         sk_dict.add_file_kmers(
@@ -482,6 +481,7 @@ where
         if sk_dict.ksize() == 0 {
             panic!("File has no valid sequence");
         }
+        sk_dict.kmer_filter.free_buffer();
         sk_dict
     }
 
@@ -513,6 +513,13 @@ where
     /// Sample name
     pub fn name(&self) -> &String {
         &self.name
+    }
+
+    /// Consumes this dict and returns its split-k-mer map; `extract_alignment_sample` packs it
+    /// for transfer.
+    #[cfg(target_family = "wasm")]
+    pub fn into_kmers(self) -> HashMap<IntT, u8> {
+        self.split_kmers
     }
 }
 
