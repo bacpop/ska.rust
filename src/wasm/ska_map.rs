@@ -3,13 +3,11 @@
 use crate::ska_dict::bit_encoding::{UInt, RC_IUPAC};
 use crate::ska_dict::SkaDict;
 use crate::ska_ref::RefSka;
-use crate::QualFilter;
 use crate::QualOpts;
 use std::marker::PhantomData;
 
-#[cfg(target_arch = "wasm32")]
+/// One mapped middle base: chromosome index, 0-based position, and IUPAC base.
 #[derive(Debug, Clone, Default)]
-/// Variant structure
 pub struct Variant {
     /// Chromosome where the variant is
     pub chrom: usize,
@@ -19,9 +17,8 @@ pub struct Variant {
     pub base: u8,
 }
 
-#[cfg(target_arch = "wasm32")]
-#[derive(Debug, Clone, Default)]
 /// SkaMap structure, to hold both mapping information as well as creation/usage methods
+#[derive(Debug, Clone, Default)]
 pub struct SkaMap<IntT> {
     /// Positions of mapped bases as (chrom, pos, base)
     mapped_bases: Vec<Variant>,
@@ -33,28 +30,22 @@ impl<IntT> SkaMap<IntT>
 where
     IntT: for<'a> UInt<'a>,
 {
-    #[cfg(target_arch = "wasm32")]
-    /// Constructor for the SkaMap struct.
+    /// Maps the split k-mers of one sample (one file, or a pair of FASTQ mates) to `reference`.
     pub fn new(
         reference: &RefSka<IntT>,
         file1: &web_sys::File,
         file2: Option<&web_sys::File>,
         proportions_reads: Option<f64>,
         rc: bool,
+        qual: &QualOpts,
     ) -> Self {
-        let qualities = QualOpts {
-            min_count: 1,
-            min_qual: 0,
-            qual_filter: QualFilter::NoFilter,
-        };
-
         let query_ska = SkaDict::<IntT>::new(
             reference.get_k(),
             0,
             (file1, file2),
             "",
             rc,
-            &qualities,
+            qual,
             proportions_reads,
         );
 
@@ -82,7 +73,6 @@ where
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
     /// Gets the mapped bases attribute.
     pub fn get_mapped_bases(&self) -> &Vec<Variant> {
         &self.mapped_bases

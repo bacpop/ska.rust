@@ -30,16 +30,16 @@
 //! ref_kmers.write_aln(&mut out_stream, threads);
 //! ```
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use std::io::Write;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use std::str;
 
 use hashbrown::hash_set::Entry::*;
 use hashbrown::HashSet;
 use rayon::prelude::*;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use noodles_vcf::{
     self as vcf,
     header::record::value::{map::Contig, Map},
@@ -51,11 +51,11 @@ use noodles_vcf::{
     },
 };
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 extern crate needletail;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use ndarray::{s, Array2, ArrayView};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use needletail::{
     parse_fastx_file,
     parser::{write_fasta, Format},
@@ -65,27 +65,25 @@ use super::QualFilter;
 pub mod aln_writer;
 use crate::ska_ref::aln_writer::AlnWriter;
 pub mod idx_check;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use crate::ska_ref::idx_check::IdxCheck;
+pub(crate) mod vcf_site;
+#[cfg(not(target_family = "wasm"))]
+use crate::ska_ref::vcf_site::VcfSite;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use crate::merge_ska_dict::MergeSkaDict;
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 use crate::ska_dict::bit_encoding::UInt;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 use crate::ska_dict::bit_encoding::{UInt, RC_IUPAC};
 use crate::ska_dict::split_kmer::SplitKmer;
 
-#[cfg(target_arch = "wasm32")]
-use crate::wasm::{
-    fastx_wasm::open_fasta,
-    ska_map::Variant,
-};
-#[cfg(target_arch = "wasm32")]
-use crate::logw;
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
+use crate::wasm::{fastx_wasm::open_fasta, ska_map::Variant};
+#[cfg(target_family = "wasm")]
 use seq_io::fasta::Record;
-#[cfg(target_arch = "wasm32")]
+#[cfg(target_family = "wasm")]
 use std::io::Read;
 
 /// A split k-mer in the reference sequence encapsulated with positional data.
@@ -123,7 +121,6 @@ where
 
     /// Input sequence
     /// Chromosome names
-    #[cfg(not(target_arch = "wasm32"))]
     chrom_names: Vec<String>,
     /// Sequence, indexed by chromosome, then position
     seq: Vec<Vec<u8>>,
@@ -132,18 +129,18 @@ where
 
     /// Mapping information
     /// Positions of mapped bases as (chrom, pos)
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     mapped_pos: Vec<(usize, usize)>,
     /// Array of mapped bases, rows loci, columns samples
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     mapped_variants: Array2<u8>,
     /// Names of the mapped samples
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     mapped_names: Vec<String>,
 }
 
 /// [`u8`] representation used elsewhere to [`noodles_vcf::record::reference_bases::Base`]
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 #[inline]
 fn u8_to_base(ref_base: u8) -> Base {
     match ref_base {
@@ -157,7 +154,7 @@ fn u8_to_base(ref_base: u8) -> Base {
 
 /// The VCF KEYS field used is currently just genotype (GT)
 /// These can be used as [`Keys`] in the genotype builder
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_family = "wasm"))]
 #[inline]
 fn gt_keys() -> Keys {
     Keys::try_from(vec![key::GENOTYPE]).unwrap()
@@ -167,7 +164,7 @@ impl<IntT> RefSka<IntT>
 where
     IntT: for<'a> UInt<'a>,
 {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     /// Whether [`map`] has been run
     fn is_mapped(&self) -> bool {
         self.mapped_variants.nrows() > 0
@@ -185,7 +182,7 @@ where
     /// - File doesn't exist or can't be opened.
     /// - File cannot be parsed as FASTA (FASTQ is not supported).
     /// - If there are no valid split k-mers.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn new(k: usize, filename: &str, rc: bool, ambig_mask: bool, repeat_mask: bool) -> Self {
         if !(5..=63).contains(&k) || k.is_multiple_of(2) {
             panic!("Invalid k-mer length");
@@ -322,7 +319,7 @@ where
     /// - File doesn't exist or can't be opened.
     /// - File cannot be parsed as FASTA (FASTQ is not supported).
     /// - If there are no valid split k-mers.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     pub fn new<F: Read>(
         k: usize,
         file: &mut F,
@@ -338,14 +335,18 @@ where
 
         let mut split_kmer_pos = Vec::new();
         let mut seq = Vec::new();
-        // let mut chrom_names = Vec::new();
+        let mut chrom_names = Vec::new();
         let mut singles = HashSet::new();
         let mut repeats = HashSet::new();
 
         let mut chrom = 0;
         while let Some(record) = reader.next() {
             let seqrec = record.expect("Invalid FASTA record");
-            // chrom_names.push(seqrec.id().unwrap().to_owned());
+            chrom_names.push(
+                seqrec
+                    .id()
+                    .map_or_else(|_| format!("contig_{}", chrom + 1), |id| id.to_string()),
+            );
             split_kmer_pos.reserve(
                 seqrec
                     .full_seq()
@@ -458,13 +459,10 @@ where
                 }
             }
             if cfg!(debug_assertions) {
-                logw(
-                    &format!(
-                        "Masking {} unique split k-mer repeats spanning {} bases",
-                        repeats.len(),
-                        repeat_coors.len()
-                    ),
-                    None,
+                log::info!(
+                    "Masking {} unique split k-mer repeats spanning {} bases",
+                    repeats.len(),
+                    repeat_coors.len()
                 );
             }
         }
@@ -473,7 +471,7 @@ where
             k,
             seq,
             ambig_mask,
-            // chrom_names,
+            chrom_names,
             split_kmer_pos,
             repeat_coors,
             // mapped_pos: Vec::new(),
@@ -504,7 +502,7 @@ where
     /// # Panics
     ///
     /// If k-mer sizes are incompatible
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn map(&mut self, ska_dict: &MergeSkaDict<IntT>) {
         if self.k != ska_dict.kmer_len() {
             panic!(
@@ -543,12 +541,12 @@ where
     }
 
     /// A direct [`Iterator`] over the reference's split-kmers.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     pub fn kmers(&self) -> impl Iterator<Item = &RefKmer<IntT>> + '_ {
         self.split_kmer_pos.iter()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     /// Calls the necessary parts of AlnWriter (in parallel) to produce all the
     /// pseudoalignments. The calling function either modifies these (VCF) or
     /// simply writes them out (ALN)
@@ -586,7 +584,7 @@ where
         seq_writers
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     /// Calls the necessary parts of AlnWriter (in parallel) to produce all the
     /// pseudoalignments. The calling function simply writes them out (ALN)
     pub fn pseudoalignment(&self, mapped_bases: &[Variant]) -> Vec<String> {
@@ -632,7 +630,7 @@ where
     /// # Panics
     ///
     /// If [`RefSka::map()`] has not been run yet, or no split-kmers mapped.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn write_aln<W: Write>(
         &self,
         f: &mut W,
@@ -668,7 +666,7 @@ where
     ///
     /// If [`RefSka::map()`] has not been run yet, or no split-kmers mapped to
     /// the reference.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(target_family = "wasm"))]
     pub fn write_vcf<W: Write>(&self, f: &mut W, threads: usize) -> Result<(), std::io::Error> {
         if !self.is_mapped() {
             panic!("No split k-mers mapped to reference");
@@ -708,57 +706,54 @@ where
         for (sample_variants, (map_chrom, map_pos)) in var_t_owned.outer_iter().zip(idx_map.iter())
         {
             let ref_base = self.seq[map_chrom][map_pos];
-            let ref_allele = u8_to_base(ref_base);
-
-            let mut genotype_vec = Vec::with_capacity(var_t_owned.ncols());
-            let mut alt_bases: Vec<Base> = Vec::new();
-            let mut variant = false;
-            for mapped_base in sample_variants {
-                let gt = if *mapped_base == ref_base {
-                    String::from("0")
-                } else if *mapped_base == b'-' {
-                    variant = true;
-                    String::from(".")
-                } else {
-                    variant = true;
-                    let alt_base = u8_to_base(*mapped_base);
-                    if !alt_bases.contains(&alt_base) {
-                        alt_bases.push(alt_base);
-                    }
-                    (alt_bases.iter().position(|&r| r == alt_base).unwrap() + 1).to_string()
-                };
-                genotype_vec.push(vec![Some(Value::String(gt))]);
-            }
-            if variant {
-                let genotypes = Genotypes::new(keys.clone(), genotype_vec);
-                let alt_alleles: Vec<Allele> =
-                    alt_bases.iter().map(|a| Allele::Bases(vec![*a])).collect();
-                let record = vcf::Record::builder()
-                    .set_chromosome(
-                        self.chrom_names[map_chrom]
-                            .parse()
-                            .expect("Invalid chromosome name"),
-                    )
-                    .set_position(Position::from(map_pos + 1))
-                    .add_reference_base(ref_allele)
-                    .set_alternate_bases(AlternateBases::from(alt_alleles))
-                    .set_genotypes(genotypes)
-                    .build()
-                    .expect("Could not construct record");
-                writer.write_record(&header, &record)?;
-            }
+            let Some(site) = VcfSite::new(ref_base, sample_variants.iter().copied()) else {
+                continue;
+            };
+            let genotype_vec: Vec<Vec<Option<Value>>> = site
+                .genotypes
+                .iter()
+                .map(|genotype| {
+                    let gt = genotype.map_or_else(|| String::from("."), |index| index.to_string());
+                    vec![Some(Value::String(gt))]
+                })
+                .collect();
+            let genotypes = Genotypes::new(keys.clone(), genotype_vec);
+            let alt_alleles: Vec<Allele> = site
+                .alt_bases
+                .iter()
+                .map(|&alt| Allele::Bases(vec![u8_to_base(alt)]))
+                .collect();
+            let record = vcf::Record::builder()
+                .set_chromosome(
+                    self.chrom_names[map_chrom]
+                        .parse()
+                        .expect("Invalid chromosome name"),
+                )
+                .set_position(Position::from(map_pos + 1))
+                .add_reference_base(u8_to_base(ref_base))
+                .set_alternate_bases(AlternateBases::from(alt_alleles))
+                .set_genotypes(genotypes)
+                .build()
+                .expect("Could not construct record");
+            writer.write_record(&header, &record)?;
         }
         Ok(())
     }
 
     /// Returns the k value associated with this SkaRef struct
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     pub fn get_k(&self) -> usize {
         self.k
     }
 
+    /// Chromosome names, in reference order.
+    #[cfg(target_family = "wasm")]
+    pub fn get_chrom_names(&self) -> &[String] {
+        &self.chrom_names
+    }
+
     /// Returns a reference to the sequence
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(target_family = "wasm")]
     pub fn get_seq(&self) -> &Vec<Vec<u8>> {
         &self.seq
     }
